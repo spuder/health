@@ -335,6 +335,7 @@ function MonthCard({ month, protocols, isCurrent, userId, onRefresh }) {
 export default function ProtocolsSection({ data = [], userId, onRefresh }) {
   const scrollRef = useRef()
   const hasScrolled = useRef(false)
+  const [fade, setFade] = useState({ left: false, right: false })
   const cur = currentYM()
   const months = useMemo(() => getVisibleMonths(data), [data])
 
@@ -347,16 +348,31 @@ export default function ProtocolsSection({ data = [], userId, onRefresh }) {
     return map
   }, [data])
 
-  // Center the current month once on first load
+  function updateFade() {
+    const el = scrollRef.current
+    if (!el) return
+    const left = el.scrollLeft > 4
+    const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 4
+    setFade(f => (f.left === left && f.right === right ? f : { left, right }))
+  }
+
+  // Center the current month once on first load (scrolls only the strip, not the page)
   useEffect(() => {
-    if (hasScrolled.current || !scrollRef.current || !months.length) return
-    const cards = scrollRef.current.querySelectorAll('[data-month-card]')
-    const idx = months.indexOf(cur)
-    if (cards[idx]) {
-      cards[idx].scrollIntoView({ behavior: 'instant', inline: 'center', block: 'nearest' })
+    const el = scrollRef.current
+    if (hasScrolled.current || !el || !months.length) return
+    const cards = el.querySelectorAll('[data-month-card]')
+    const card = cards[months.indexOf(cur)]
+    if (card) {
+      el.scrollLeft = card.offsetLeft - (el.clientWidth - card.offsetWidth) / 2
       hasScrolled.current = true
     }
+    updateFade()
   }, [months.join(',')])
+
+  useEffect(() => {
+    window.addEventListener('resize', updateFade)
+    return () => window.removeEventListener('resize', updateFade)
+  }, [])
 
   return (
     <section id="protocols" className="mb-16">
@@ -370,14 +386,13 @@ export default function ProtocolsSection({ data = [], userId, onRefresh }) {
       <div className="relative">
         <div
           ref={scrollRef}
-          className="flex overflow-x-auto pb-2"
+          onScroll={updateFade}
+          className="flex overflow-x-auto pb-2 px-2"
           style={{
             scrollSnapType: 'x mandatory',
             scrollbarWidth: 'none',
             msOverflowStyle: 'none',
             gap: 16,
-            paddingLeft: 'max(8px, calc(50% - 170px))',
-            paddingRight: 'max(8px, calc(50% - 170px))',
           }}
         >
           {months.map(month => (
@@ -391,9 +406,9 @@ export default function ProtocolsSection({ data = [], userId, onRefresh }) {
             />
           ))}
         </div>
-        {/* Side fade hints */}
-        <div className="pointer-events-none absolute left-0 top-0 bottom-2 w-6 sm:w-16 bg-gradient-to-r from-[#0d1520] to-transparent" />
-        <div className="pointer-events-none absolute right-0 top-0 bottom-2 w-6 sm:w-16 bg-gradient-to-l from-[#0d1520] to-transparent" />
+        {/* Side fade hints: only shown when there is more to scroll that way */}
+        <div className={`pointer-events-none absolute left-0 top-0 bottom-2 w-6 sm:w-12 bg-gradient-to-r from-[#0d1520] to-transparent transition-opacity ${fade.left ? 'opacity-100' : 'opacity-0'}`} />
+        <div className={`pointer-events-none absolute right-0 top-0 bottom-2 w-6 sm:w-12 bg-gradient-to-l from-[#0d1520] to-transparent transition-opacity ${fade.right ? 'opacity-100' : 'opacity-0'}`} />
       </div>
     </section>
   )

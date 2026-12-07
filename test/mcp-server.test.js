@@ -30,7 +30,7 @@ before(async () => {
     command: process.execPath,
     args: [path.join(root, 'mcp-server.js')],
     cwd: root,
-    env: { ...process.env, DATA_DIR: dataDir, HEALTH_USER_ID: '' },
+    env: { ...process.env, DATA_DIR: dataDir, HEALTH_USER_ID: 'alice' },
     stderr: 'ignore',
   }))
 })
@@ -45,8 +45,8 @@ test('advertises the expected tools', async () => {
   assert.deepEqual(tools.map(t => t.name).sort(), [
     'add_event', 'add_protocol_item', 'add_view', 'copy_protocol_to_next_month',
     'create_protocol', 'delete_event', 'delete_metric', 'delete_protocol',
-    'delete_protocol_item', 'get_bloodwork', 'get_metric_rows', 'get_view_data',
-    'list_events', 'list_metrics', 'list_protocols', 'list_users', 'list_views',
+    'delete_protocol_item', 'get_bloodwork', 'get_metric_rows', 'get_profile',
+    'get_view_data', 'list_events', 'list_metrics', 'list_protocols', 'list_views',
     'log_bloodwork', 'log_body', 'log_metrics', 'query_metrics', 'remove_view',
     'update_protocol', 'update_protocol_item', 'update_view',
   ])
@@ -59,52 +59,60 @@ test('advertises the expected tools', async () => {
   }
 })
 
-test('list_users and user resolution', async () => {
-  assert.deepEqual((await call('list_users')).data.map(u => u.id), ['alice', 'bob'])
-  const r = await call('list_metrics')
-  assert.equal(r.isError, true)
-  assert.match(r.text, /user_id is required/)
-  assert.match((await call('list_metrics', { user_id: 'carol' })).text, /not found/)
+test('bound to one profile: no tool accepts user_id, get_profile reports it', async () => {
+  const { tools } = await client.listTools()
+  for (const t of tools) assert.equal(t.inputSchema.properties?.user_id, undefined, `${t.name} takes no user_id`)
+  const p = (await call('get_profile')).data
+  assert.equal(p.id, 'alice')
+  assert.equal(p.access, 'write')
+})
+
+test('stdio refuses to start without a profile when several exist', async () => {
+  const { spawnSync } = await import('child_process')
+  const r = spawnSync(process.execPath, [path.join(root, 'mcp-server.js')], {
+    cwd: root, env: { ...process.env, DATA_DIR: dataDir, HEALTH_USER_ID: '' }, encoding: 'utf8', input: '',
+  })
+  assert.equal(r.status, 1)
+  assert.match(r.stderr, /set HEALTH_USER_ID to one of: alice, bob/)
 })
 
 test('list_metrics and query_metrics', async () => {
-  const metrics = (await call('list_metrics', { user_id: 'alice' })).data
+  const metrics = (await call('list_metrics', {})).data
   assert.deepEqual(metrics.map(m => m.metric), ['running_pace', 'weight'])
-  const q = (await call('query_metrics', { user_id: 'alice', metrics: ['running_pace'] })).data
+  const q = (await call('query_metrics', { metrics: ['running_pace'] })).data
   assert.deepEqual(q.series.running_pace.map(p => p.value), [9.5, 9.1])
   assert.equal(q.summary.running_pace.min, 9.1)
-  const s = (await call('query_metrics', { user_id: 'alice', metrics: ['running_pace'], summary_only: true })).data
+  const s = (await call('query_metrics', { metrics: ['running_pace'], summary_only: true })).data
   assert.equal(s.series, undefined)
   assert.equal(s.summary.running_pace.count, 2)
 })
 
 test('add, list, get data, update, remove a view', async () => {
-  const added = (await call('add_view', { user_id: 'alice', title: 'Outdoor run pace', metrics: ['running_pace'], range_days: 90 })).data
+  const added = (await call('add_view', { title: 'Outdoor run pace', metrics: ['running_pace'], range_days: 90 })).data
   assert.equal(added.slug, 'outdoor-run-pace')
   assert.equal(added.created_by, 'agent')
 
-  const views = (await call('list_views', { user_id: 'alice' })).data
+  const views = (await call('list_views', {})).data
   assert.deepEqual(views.map(v => v.slug), ['outdoor-run-pace'])
-  assert.deepEqual((await call('list_views', { user_id: 'bob' })).data, [], 'views are per profile')
 
-  const data = (await call('get_view_data', { user_id: 'alice', view: 'outdoor-run-pace', days: 3650 })).data
+  const data = (await call('get_view_data', { view: 'outdoor-run-pace', days: 3650 })).data
   assert.equal(data.series.running_pace.length, 2)
 
-  const hidden = (await call('update_view', { user_id: 'alice', view: added.id, starred: false })).data
+  const hidden = (await call('update_view', { view: added.id, starred: false })).data
   assert.equal(hidden.starred, false)
-  assert.deepEqual((await call('list_views', { user_id: 'alice', starred_only: true })).data, [])
+  assert.deepEqual((await call('list_views', { starred_only: true })).data, [])
 
-  const removed = await call('remove_view', { user_id: 'alice', view: 'outdoor-run-pace' })
+  const removed = await call('remove_view', { view: 'outdoor-run-pace' })
   assert.equal(removed.data.removed.slug, 'outdoor-run-pace')
-  assert.match((await call('remove_view', { user_id: 'alice', view: 'outdoor-run-pace' })).text, /not found/)
+  assert.match((await call('remove_view', { view: 'outdoor-run-pace' })).text, /not found/)
 })
 
 test('add_view rejects unknown metrics unless allowed, and duplicate slugs', async () => {
-  const r = await call('add_view', { user_id: 'alice', title: 'VO2', metrics: ['vo2_max'] })
+  const r = await call('add_view', { title: 'VO2', metrics: ['vo2_max'] })
   assert.equal(r.isError, true)
   assert.match(r.text, /no data for metric/)
-  const ok = await call('add_view', { user_id: 'alice', title: 'VO2', metrics: ['vo2_max'], allow_unknown_metrics: true })
+  const ok = await call('add_view', { title: 'VO2', metrics: ['vo2_max'], allow_unknown_metrics: true })
   assert.equal(ok.isError, undefined)
-  const dup = await call('add_view', { user_id: 'alice', title: 'VO2', metrics: ['weight'] })
+  const dup = await call('add_view', { title: 'VO2', metrics: ['weight'] })
   assert.match(dup.text, /already exists/)
 })

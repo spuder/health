@@ -1,3 +1,5 @@
+import AgentAccessPanel from './AgentAccessPanel'
+
 const CATEGORIES = [
   { id: 'body',      label: 'Body',       icon: '⚖️',  description: 'Weight, BMI, and body composition' },
   { id: 'sleep',     label: 'Sleep',      icon: '🌙',  description: 'Sleep duration and quality' },
@@ -49,6 +51,7 @@ export default function SettingsSection({ hiddenSections, onToggle }) {
           })}
         </div>
       </div>
+      <AgentAccessPanel />
     </div>
   )
 }

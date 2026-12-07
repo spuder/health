@@ -71,6 +71,11 @@ export const api = {
   updateView:   (userId, view, p) => req(`/${userId}/views/${encodeURIComponent(view)}`, { method: 'PATCH', body: JSON.stringify(p) }),
   removeView:   (userId, view)    => req(`/${userId}/views/${encodeURIComponent(view)}`, { method: 'DELETE' }),
 
+  // ── Agent access (MCP tokens) ─────────────────────────────
+  getMcpTokens:    (userId)       => req(`/${userId}/mcp-tokens`),
+  createMcpToken:  (userId, data) => req(`/${userId}/mcp-tokens`, { method: 'POST', body: JSON.stringify(data) }),
+  revokeMcpToken:  (userId, id)   => req(`/${userId}/mcp-tokens/${id}`, { method: 'DELETE' }),
+
   // ── DNA ───────────────────────────────────────────────────
   getDna:         (userId)     => req(`/${userId}/dna`),
   addDnaTrait:    (userId, e)  => req(`/${userId}/dna/traits`, { method: 'POST', body: JSON.stringify(e) }),

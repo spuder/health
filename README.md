@@ -43,7 +43,7 @@
 - **Track protocols:** supplements and medications over time.
 - **Optional OCR** scanning of bloodwork.
 - **REST API** to sync with external services.
-- **MCP server** so AI agents can query and log your data (weight, bloodwork, protocols, and more) and add or remove dashboard views.
+- **MCP server** so AI agents (Grok, Claude, ...) can read and update your data (weight, bloodwork, protocols, and more) over the network, using per-profile tokens.
 
 ## What it does
 
@@ -142,11 +142,46 @@ Just drop the PDF/PNG/CSV into the 'import' page, AI will OCR then import values
 
 ## MCP server (agents)
 
-`mcp-server.js` is a [Model Context Protocol](https://modelcontextprotocol.io/) server, so an agent (Claude Desktop, Claude Code, Cursor, or any MCP client) can query and log your health data, manage your supplement and medication protocols, and add or remove charts on the dashboard. It runs over stdio and reads the same `DATA_DIR` as the web server, so views an agent adds appear in the **Views** section (it refreshes when the tab regains focus). It does not need `ANTHROPIC_API_KEY`.
+The dashboard serves a [Model Context Protocol](https://modelcontextprotocol.io/) endpoint at **`/mcp`** (Streamable HTTP). Agents such as Grok, Claude and ChatGPT can use it to query and log your health data, manage your supplement and medication protocols, and add or remove charts on the dashboard. Changes show up in the dashboard right away.
+
+**Each connection is scoped to one profile.** You create access tokens per profile under **Settings → Agent access (MCP)**. A token can only read or write the profile it was created for: no tool takes a user id, so an agent can't reach another family member's data even by mistake. Tokens are either **read only** (write tools are hidden entirely) or **read & write**. You can revoke a token at any time, and deleting a profile revokes all of its tokens. The settings page shows when each token was last used, and the server logs one line per tool call.
+
+### Connecting an agent
+
+Send the token as `Authorization: Bearer <token>`.
+
+**Grok (xAI API)**, using remote MCP tools:
+
+```python
+from xai_sdk.tools import mcp
+mcp(server_url="https://health.example.com/mcp", server_label="health",
+    authorization="Bearer hmcp_...")
+```
+
+**Claude Code:**
+
+```bash
+claude mcp add --transport http health https://health.<your-tailnet>.ts.net/mcp \
+  --header "Authorization: Bearer hmcp_..."
+```
+
+**Any other client:** use the URL `https://<your-host>/mcp`, the Streamable HTTP transport, and the same header.
+
+Then ask things like *"Look at my last two blood panels and my current protocol, and suggest changes for next month"*, *"Log 181.4 lb for today"*, or *"Copy my December protocol to January, and swap creatine 5g for 10g."*
+
+### Exposing it to cloud agents (read this)
+
+Grok, ChatGPT and other hosted agents call MCP servers **from their own cloud**, so they can't reach an address that's only on your tailnet. You have to make `/mcp` reachable from the internet, and **only `/mcp`**:
+
+- `/mcp` requires a token. **The rest of the app (`/` and `/api/...`) has no authentication at all**, and that includes the endpoint that creates tokens. If the whole app is public, anyone can read your data and mint themselves a token.
+- With Tailscale Funnel, publish just that path, e.g. `tailscale funnel --bg --set-path /mcp http://127.0.0.1:3001/mcp`. With a reverse proxy, forward only `/mcp`. The docktail labels in `compose.yaml` keep the full app tailnet-only, and that should stay true.
+- Agents running on a machine inside your tailnet (Claude Code on your laptop, for example) can use the tailnet URL directly, with no funnel needed.
+
+### Tools
 
 | Tool | What it does |
 | --- | --- |
-| `list_users` | List profiles |
+| `get_profile` | The profile this token is bound to, and its access level |
 | `list_metrics` | Every metric key with counts, date span, sources and latest value |
 | `query_metrics` | Daily series plus min/max/avg/first/last for one or more metrics, by date range or last N days |
 | `list_views` | The custom views on the dashboard |
@@ -166,48 +201,16 @@ Just drop the PDF/PNG/CSV into the 'import' page, AI will OCR then import values
 | `add_protocol_item` / `update_protocol_item` / `delete_protocol_item` | Manage a protocol's items |
 | `copy_protocol_to_next_month` | Carry a protocol and its items into the next month |
 
-Every tool takes an optional `user_id`. Set `HEALTH_USER_ID` to pick a default profile; with a single profile it is picked automatically. Writes use the source `manual` unless you pass `source`. Writing the same date, metric and source again overwrites the value. Delete tools are marked `destructiveHint`, so MCP clients ask before running them.
+Writes use the source `manual` unless you pass `source`. Writing the same date, metric and source again overwrites the value. Delete tools are marked `destructiveHint`, so MCP clients ask before running them.
 
-Run it by hand:
+### Local stdio (optional)
 
-```bash
-DATA_DIR=./data HEALTH_USER_ID=your-user-id npm run mcp
-```
-
-**Claude Desktop / Cursor** (`claude_desktop_config.json` or `.cursor/mcp.json`), from a checkout:
-
-```json
-{
-  "mcpServers": {
-    "health": {
-      "command": "node",
-      "args": ["/path/to/health/mcp-server.js"],
-      "env": { "DATA_DIR": "/path/to/health/data", "HEALTH_USER_ID": "your-user-id" }
-    }
-  }
-}
-```
-
-**Claude Code:**
+To run on the same machine without a token, `mcp-server.js` also speaks stdio. It is bound to one profile through `HEALTH_USER_ID`; that's optional only when exactly one profile exists. Set `HEALTH_MCP_READ_ONLY=1` for read-only access.
 
 ```bash
 claude mcp add health --env DATA_DIR=/path/to/health/data --env HEALTH_USER_ID=your-user-id -- node /path/to/health/mcp-server.js
+# or inside the container:  docker exec -i -e HEALTH_USER_ID=your-user-id health node mcp-server.js
 ```
-
-**Against the Docker deployment**, run it inside the running container so it shares the `/data` volume:
-
-```json
-{
-  "mcpServers": {
-    "health": {
-      "command": "docker",
-      "args": ["exec", "-i", "-e", "HEALTH_USER_ID=your-user-id", "health", "node", "mcp-server.js"]
-    }
-  }
-}
-```
-
-(`health` is the container name; use `docker compose ps` to find yours.) Then ask things like *"How has my resting heart rate trended over the last 90 days?"* or *"Add a view of my outdoor running pace, and remove it when I stop running."*
 
 The same views are available over REST: `GET/POST /api/{userId}/views`, `GET/PATCH/DELETE /api/{userId}/views/{id-or-slug}`, `GET /api/{userId}/views/{id-or-slug}/data`, plus `GET /api/{userId}/metrics` and `GET /api/{userId}/metrics/query?metric=weight&days=30`.
 

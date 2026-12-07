@@ -41,6 +41,8 @@ jobs:
         node --check health-data.js
         node --check protocols.js
         node --check mcp-server.js
+        node --check mcp-http.js
+        node --check mcp-tokens.js
 
     - name: Install dependencies
       run: |

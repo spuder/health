@@ -12,6 +12,8 @@ import { getDb, readUsers, writeUsers, archiveUserDb, archiveUserPdfs, archiveUs
 import { BODY_METRICS, SLEEP_METRICS, EXERCISE_METRICS, HEARTRATE_METRICS, SECTION_METRICS, markerRanges } from './markers.js'
 import { normalizeMetricKey, upsertMetrics, getMetricRows, deleteMetricRow } from './health-data.js'
 import { listProtocols, createProtocol, updateProtocol, deleteProtocol, addSubProtocol, updateSubProtocol, deleteSubProtocol, copyProtocolToNextMonth } from './protocols.js'
+import { listTokens, createToken, revokeToken, revokeAllTokensForUser } from './mcp-tokens.js'
+import { mountMcpHttp } from './mcp-http.js'
 import { listViews, getView, addView, updateView, removeView, ViewError } from './views.js'
 import { listMetrics, queryMetrics, getViewData } from './metrics-query.js'
 
@@ -169,6 +171,11 @@ app.delete('/api/users/:userId', requireUser, (req, res) => {
   // Manifest first: if an archive rename fails midway the profile is still
   // gone from the UI, rather than listed but holding a closed connection.
   writeUsers(readUsers().filter(u => u.id !== userId))
+
+  // MCP tokens are bound to the profile id, and ids are slugs of the display
+  // name: a re-created profile with the same name must not inherit them.
+  const tokensRevoked = revokeAllTokensForUser(userId)
+  if (tokensRevoked) console.log(`[users] ${userId}: revoked ${tokensRevoked} MCP token(s)`)
 
   const archived = { db: [], pdfs: null, dna: null }
   try {
@@ -1740,6 +1747,29 @@ app.delete('/api/:userId/views/:view', requireUser, (req, res) => {
   try { res.json({ ok: true, removed: removeView(getDb(req.params.userId), req.params.view) }) }
   catch (err) { sendViewError(res, err) }
 })
+
+// ─────────────────────────────────────────────────────────────
+// MCP (agent access). Tokens are per profile; POST /mcp itself is mcp-http.js.
+// These management routes are under /api, which has no auth: like the rest of
+// /api they must only be reachable from the tailnet, never publicly.
+// ─────────────────────────────────────────────────────────────
+
+app.get('/api/:userId/mcp-tokens', requireUser, (req, res) => {
+  res.json(listTokens(req.params.userId))
+})
+
+// Returns the plaintext token exactly once.
+app.post('/api/:userId/mcp-tokens', requireUser, (req, res) => {
+  try { res.status(201).json(createToken(req.params.userId, req.body ?? {})) }
+  catch (err) { sendViewError(res, err) }
+})
+
+app.delete('/api/:userId/mcp-tokens/:id', requireUser, (req, res) => {
+  try { res.json({ ok: true, revoked: revokeToken(req.params.userId, req.params.id) }) }
+  catch (err) { sendViewError(res, err) }
+})
+
+mountMcpHttp(app)
 
 // Unmatched /api/* paths must 404 as JSON. Falling through to the catch-all
 // below answered them with index.html and a 200, so `res.json()` in

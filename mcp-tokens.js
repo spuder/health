@@ -24,7 +24,7 @@ const sha256 = s => crypto.createHash('sha256').update(s).digest('hex')
 const HASH_RE = /^[0-9a-f]{64}$/
 
 // Throws on an unreadable or malformed file. The management routes surface
-// that as a 500; verifyToken (the public path) fails closed instead.
+// that as a 500; verifyToken (every /mcp request) fails closed instead.
 function readAll() {
   let raw
   try { raw = fs.readFileSync(TOKENS_FILE(), 'utf8') }
@@ -89,8 +89,8 @@ export function revokeAllTokensForUser(userId) {
 const LAST_USED_RESOLUTION_MS = 60_000
 
 // Returns { id, user_id, access, label } for a valid token, else null.
-// This runs on the public /mcp route before anything else, so it must never
-// throw: a corrupt token file means "nobody is authorized", not a crash.
+// This runs first on every /mcp request, so it must never throw: a corrupt
+// token file means "nobody is authorized", not a crash.
 export function verifyToken(token) {
   if (typeof token !== 'string' || !token.startsWith(TOKEN_PREFIX)) return null
   let all

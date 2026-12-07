@@ -5,9 +5,8 @@
 // built for exactly that profile on every request (stateless mode: no session
 // table to leak between profiles, nothing lost on restart).
 //
-// This is the only route meant to be reachable from outside the tailnet (e.g.
-// via Tailscale Funnel, so Grok and other cloud-hosted agents can call it). The
-// rest of /api has no auth and must stay private: see the README.
+// Like the rest of the app this is tailnet-only (docktail), never public. The
+// token is what scopes an agent to one profile; it isn't a perimeter.
 
 import express from 'express'
 import cors from 'cors'
@@ -37,8 +36,8 @@ function logCalls(auth, body) {
   }
 }
 
-// Public endpoint, so the body is parsed only after the token checks out, and
-// with a limit sized for tool calls, not the 50 MB the PDF-import routes need.
+// The body is parsed only after the token checks out, with a limit sized for
+// tool calls rather than the 50 MB the PDF-import routes need.
 const MCP_BODY_LIMIT = '1mb'
 
 // Token-authenticated, so allowing any origin is safe here and lets browser-based

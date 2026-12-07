@@ -32,11 +32,11 @@ const PORT = process.env.PORT || 3001
 // proxy in dev, and Health Auto Export / scripts aren't browsers. The old
 // allow-every-origin cors() let any web page the user visited while on the
 // tailnet call /api from their browser and read the response, which (with
-// POST /mcp-tokens) would hand that page a write token usable from the
-// public /mcp. Only /mcp sends CORS headers (mcp-http.js), and it requires a token.
+// POST /mcp-tokens) would hand that page a write token. Only /mcp sends CORS
+// headers (mcp-http.js), and it requires a token.
 //
-// /mcp is skipped here: it's public, so it parses its own (small) body only
-// after the token has been checked.
+// /mcp is skipped here: it parses its own (small) body only after the token
+// has been checked.
 const jsonBody = express.json({ limit: '50mb' })
 app.use((req, res, next) => (req.path === '/mcp' ? next() : jsonBody(req, res, next)))
 app.use(express.static(path.join(__dirname, 'client/dist')))
@@ -1761,7 +1761,7 @@ app.delete('/api/:userId/views/:view', requireUser, (req, res) => {
 // ─────────────────────────────────────────────────────────────
 // MCP (agent access). Tokens are per profile; POST /mcp itself is mcp-http.js.
 // These management routes are under /api, which has no auth: like the rest of
-// /api they must only be reachable from the tailnet, never publicly.
+// /api they rely on the app being tailnet-only.
 // ─────────────────────────────────────────────────────────────
 
 // Defense in depth on top of having no CORS: refuse token routes when the

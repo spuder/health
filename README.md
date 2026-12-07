@@ -43,7 +43,7 @@
 - **Track protocols:** supplements and medications over time.
 - **Optional OCR** scanning of bloodwork.
 - **REST API** to sync with external services.
-- **MCP server** so AI agents (Grok, Claude, ...) can read and update your data (weight, bloodwork, protocols, and more) over the network, using per-profile tokens.
+- **MCP server** so AI agents on your tailnet can read and update your data (weight, bloodwork, protocols, and more), using per-profile tokens.
 
 ## What it does
 
@@ -142,21 +142,13 @@ Just drop the PDF/PNG/CSV into the 'import' page, AI will OCR then import values
 
 ## MCP server (agents)
 
-The dashboard serves a [Model Context Protocol](https://modelcontextprotocol.io/) endpoint at **`/mcp`** (Streamable HTTP). Agents such as Grok, Claude and ChatGPT can use it to query and log your health data, manage your supplement and medication protocols, and add or remove charts on the dashboard. Changes show up in the dashboard right away.
+The dashboard serves a [Model Context Protocol](https://modelcontextprotocol.io/) endpoint at **`/mcp`** (Streamable HTTP). Agents on your tailnet (Claude Code, Grok, scripts, ...) can use it to query and log your health data, manage your supplement and medication protocols, and add or remove charts on the dashboard. Changes show up in the dashboard right away.
 
 **Each connection is scoped to one profile.** You create access tokens per profile under **Settings → Agent access (MCP)**. A token can only read or write the profile it was created for: no tool takes a user id, so an agent can't reach another family member's data even by mistake. Tokens are either **read only** (write tools are hidden entirely) or **read & write**. You can revoke a token at any time, and deleting a profile revokes all of its tokens. The settings page shows when each token was last used, and the server logs one line per tool call.
 
 ### Connecting an agent
 
-Send the token as `Authorization: Bearer <token>`.
-
-**Grok (xAI API)**, using remote MCP tools:
-
-```python
-from xai_sdk.tools import mcp
-mcp(server_url="https://health.example.com/mcp", server_label="health",
-    authorization="Bearer hmcp_...")
-```
+The endpoint lives on your tailnet at the docktail service address, **`https://health.<your-tailnet>.ts.net/mcp`**. Like the rest of the dashboard it is never exposed publicly. Send the token as `Authorization: Bearer <token>`.
 
 **Claude Code:**
 
@@ -165,24 +157,11 @@ claude mcp add --transport http health https://health.<your-tailnet>.ts.net/mcp 
   --header "Authorization: Bearer hmcp_..."
 ```
 
-**Any other client:** use the URL `https://<your-host>/mcp`, the Streamable HTTP transport, and the same header.
+**Any other MCP client** (a Grok CLI or bot, Cursor, your own scripts, ...): use that URL, the Streamable HTTP transport, and the same header.
+
+**The agent has to run on a device in your tailnet.** Agents that call MCP servers from their vendor's cloud can't reach a tailnet address. That includes xAI's API remote MCP tool (`server_url=...`), ChatGPT connectors and claude.ai connectors. To use Grok, run the agent (CLI, bot or script) on a machine in your tailnet so that it connects to `/mcp` itself.
 
 Then ask things like *"Look at my last two blood panels and my current protocol, and suggest changes for next month"*, *"Log 181.4 lb for today"*, or *"Copy my December protocol to January, and swap creatine 5g for 10g."*
-
-### Exposing it to cloud agents (read this)
-
-Grok, ChatGPT and other hosted agents call MCP servers **from their own cloud**, so they can't reach an address that's only on your tailnet. You have to make `/mcp` reachable from the internet, and **only `/mcp`**:
-
-- `/mcp` requires a token. **The rest of the app (`/` and `/api/...`) has no authentication at all**, and that includes the endpoint that creates tokens. If the whole app is public, anyone can read your data and mint themselves a token.
-- **With Tailscale Funnel**, use a dedicated port that serves only `/mcp`. Funnel is switched on per host *and port*, not per path, so funneling `:443` on a node that also serves the dashboard on `:443` would make the whole app public. For example:
-  ```bash
-  tailscale funnel --bg --https=8443 --set-path /mcp http://127.0.0.1:3001/mcp
-  # agents then use https://<host>.ts.net:8443/mcp
-  ```
-  Then **check from a device that is off the tailnet** (phone on cellular): `https://<host>.ts.net:8443/mcp` should answer `401`, while `https://<host>.ts.net:8443/api/users` and `https://<host>.ts.net/` must not load. `tailscale funnel status` shows what is public. With a reverse proxy, forward only `/mcp`.
-- Keep the docktail service (`compose.yaml`) tailnet-only.
-- `/api` sends no CORS headers and the token routes refuse cross-origin requests, so a website you visit can't use your browser to mint a token. That doesn't make it safe to expose `/api` publicly.
-- Agents running on a machine inside your tailnet (Claude Code on your laptop, for example) can use the tailnet URL directly, with no funnel needed.
 
 ### Tools
 

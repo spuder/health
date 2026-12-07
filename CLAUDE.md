@@ -15,7 +15,7 @@ npm run migrate   # scripts/migrate.js — JSON seeds → SQLite, idempotent
 
 Vite proxies `/api` → `localhost:3001`, so work against `http://localhost:5173` in dev. In production Express serves `client/dist` and has an `app.get('*')` SPA fallback, so the whole app is on `:3001`.
 
-`npm test` runs the `node:test` suite in `test/` (views data model, metric queries, the MCP server over real stdio, and the views REST routes against a booted server). Each test points `DATA_DIR` at a temp dir. There is no linter; also `node --check` the server files and exercise other endpoints with curl.
+`npm test` runs the `node:test` suite in `test/` (views data model, metric queries, the MCP server over real stdio including health-data writes and protocols, and the views, metrics and protocols REST routes against a booted server). Each test points `DATA_DIR` at a temp dir. There is no linter; also `node --check` the server files and exercise other endpoints with curl.
 
 `ANTHROPIC_API_KEY` is required — `server.js` calls `process.exit(1)` at boot without it. `.envrc` fetches it (and the Dockhand secret) via `op read` from 1Password; `make dev` sources `.envrc` itself.
 
@@ -27,7 +27,7 @@ Express API (`server.js`, single file, ~1370 lines) + `db.js` for SQLite + a Vit
 
 `metrics(date, metric, value, source)` with `UNIQUE(date, metric, source)` holds all time-series data — body comp, sleep, labs, exercise, heart rate. Adding a new metric requires **zero schema change**; writes are `INSERT ... ON CONFLICT DO UPDATE`.
 
-The per-section endpoints are just filters over that one table, driven by constants near the top of `server.js`:
+The per-section endpoints are just filters over that one table, driven by constants in `markers.js` (shared with the MCP server):
 
 - `BODY_METRICS`, `SLEEP_METRICS`, `EXERCISE_METRICS`, `HEARTRATE_METRICS` are **include** lists.
 - `GET /api/:userId/blood` is the **complement** — every metric *not* in those four lists.
@@ -44,7 +44,7 @@ Schema evolution in `getDb()`: new **tables/indexes** go in the `SCHEMA` string 
 
 ### Reference ranges are layered
 
-`BLOOD_MARKERS` in `server.js` is the hardcoded baseline (calibrated against Rythm Health's Optimal/Average zones). `GET /blood` clones it, then overlays `range_low`/`range_high`/`unit` from the `marker_configs` table (written by PDF import). `optimal_low`/`optimal_high` **only ever** come from the hardcoded table — an imported lab's printed range never overwrites the tighter optimal zone.
+`BLOOD_MARKERS` in `markers.js` is the hardcoded baseline (calibrated against Rythm Health's Optimal/Average zones). `markerRanges(db)` (used by `GET /blood` and the MCP `get_bloodwork` tool) clones it, then overlays `range_low`/`range_high`/`unit` from the `marker_configs` table (written by PDF import). `optimal_low`/`optimal_high` **only ever** come from the hardcoded table — an imported lab's printed range never overwrites the tighter optimal zone.
 
 ### Lab/InBody import is two-phase, by design
 
@@ -74,7 +74,7 @@ Styling is a dark theme with literal hex values inline in components (`bg-[#131d
 
 ### Views and the MCP server
 
-`views.js` is the data model for custom dashboard views (the `views` table: title, slug, metric keys, chart, aggregate, range, `starred`, position, `created_by`). `metrics-query.js` holds generic read queries over `metrics`. Both are plain functions over a db handle that throw `ViewError` (with a status); `server.js` (`/api/:userId/views`, `/metrics`, `/metrics/query`) and `mcp-server.js` are thin wrappers. Put view logic in `views.js`, not in a route or a tool. `mcp-server.js` is a separate stdio process that imports `db.js` directly; it must never write to stdout except through the MCP transport (it reroutes `console.log` to stderr).
+`views.js` is the data model for custom dashboard views (the `views` table: title, slug, metric keys, chart, aggregate, range, `starred`, position, `created_by`). `metrics-query.js` holds generic read queries over `metrics`. Both are plain functions over a db handle that throw `ViewError` (with a status); `server.js` (`/api/:userId/views`, `/metrics`, `/metrics/query`) and `mcp-server.js` are thin wrappers. Put view logic in `views.js`, not in a route or a tool. The same pattern holds for `health-data.js` (metric writes `upsertMetrics`/`deleteMetricRow`, raw rows `getMetricRows`, `getBloodwork`, events) behind `POST /metrics`, `GET /metrics/rows` and `DELETE /metrics/:id`, and for `protocols.js` behind the `/protocols` and `/sub-protocols` routes. `deleteProtocol` deletes the sub-protocols itself rather than relying on `ON DELETE CASCADE`, because `PRAGMA foreign_keys` is set per connection and the MCP process's connection never turns it on. `mcp-server.js` is a separate stdio process that imports `db.js` directly; it must never write to stdout except through the MCP transport (it reroutes `console.log` to stderr).
 
 ## Deployment
 

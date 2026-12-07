@@ -59,3 +59,49 @@ test('views REST lifecycle', async () => {
   assert.equal((await req('DELETE', '/dana/views/weight-trend')).status, 404)
   assert.equal((await req('GET', '/nobody/views')).status, 404)
 })
+
+test('metric write REST routes, and GET /blood still layers ranges', async () => {
+  await req('POST', '/users', { name: 'Eve' })
+  const w = await req('POST', '/eve/metrics', { date: '2026-03-01', values: { 'Vitamin D': 48, weight: 160 } })
+  assert.equal(w.status, 200)
+  assert.deepEqual(w.body.saved.map(s => s.metric), ['vitamin_d', 'weight'])
+  assert.equal((await req('POST', '/eve/metrics', { date: '2026-03-01', values: { x: 'abc' } })).status, 400)
+  assert.equal((await req('POST', '/eve/metrics', { values: { x: 1 } })).status, 400)
+
+  const blood = (await req('GET', '/eve/blood')).body
+  assert.equal(blood.markers.vitamin_d.optimal_low, 50)
+  assert.equal(blood.entries[0].vitamin_d, 48)
+  assert.equal(blood.entries[0].weight, undefined, 'body metrics stay out of Labs')
+  assert.equal((await req('GET', '/eve/body')).body.entries[0].weight, 160)
+
+  const rows = (await req('GET', '/eve/metrics/rows?metric=vitamin_d')).body
+  assert.equal(rows.length, 1)
+  assert.equal((await req('DELETE', `/eve/metrics/${rows[0].id}`)).body.deleted.metric, 'vitamin_d')
+  assert.equal((await req('DELETE', `/eve/metrics/${rows[0].id}`)).status, 404)
+})
+
+test('protocol REST routes keep the shapes ProtocolsSection relies on', async () => {
+  await req('POST', '/users', { name: 'Finn' })
+  const p = await req('POST', '/finn/protocols', { month: '2026-05', name: 'Stack' })
+  assert.equal(p.status, 200)
+  assert.deepEqual(p.body.sub_protocols, [])
+  assert.equal((await req('POST', '/finn/protocols', { month: '2026-05' })).status, 400)
+
+  const sub = (await req('POST', `/finn/protocols/${p.body.id}/sub`, { name: 'Magnesium' })).body
+  assert.equal(sub.protocol_id, p.body.id)
+  assert.equal((await req('POST', '/finn/protocols/9999/sub', { name: 'x' })).status, 404)
+  assert.equal((await req('PATCH', `/finn/sub-protocols/${sub.id}`, { name: 'Magnesium 400mg' })).body.name, 'Magnesium 400mg')
+  assert.equal((await req('PATCH', `/finn/protocols/${p.body.id}`, { color: '#ff0000' })).body.color, '#ff0000')
+
+  const copy = (await req('POST', `/finn/protocols/${p.body.id}/copy-to-next`)).body
+  assert.equal(copy.ok, true)
+  assert.equal(copy.nextMonth, '2026-06')
+
+  const list = (await req('GET', '/finn/protocols')).body
+  assert.deepEqual(list.map(x => [x.month, x.sub_protocols.map(s => s.name)]), [['2026-05', ['Magnesium 400mg']], ['2026-06', ['Magnesium 400mg']]])
+
+  assert.deepEqual((await req('DELETE', `/finn/sub-protocols/${sub.id}`)).body, { ok: true })
+  assert.deepEqual((await req('DELETE', `/finn/protocols/${p.body.id}`)).body, { ok: true })
+  assert.equal((await req('DELETE', `/finn/protocols/${p.body.id}`)).status, 404)
+  assert.equal((await req('GET', '/finn/protocols')).body.length, 1)
+})

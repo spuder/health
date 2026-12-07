@@ -43,7 +43,7 @@
 - **Track protocols:** supplements and medications over time.
 - **Optional OCR** scanning of bloodwork.
 - **REST API** to sync with external services.
-- **MCP server** so AI agents can query your data and add or remove dashboard views.
+- **MCP server** so AI agents can query and log your data (weight, bloodwork, protocols, and more) and add or remove dashboard views.
 
 ## What it does
 
@@ -142,7 +142,7 @@ Just drop the PDF/PNG/CSV into the 'import' page, AI will OCR then import values
 
 ## MCP server (agents)
 
-`mcp-server.js` is a [Model Context Protocol](https://modelcontextprotocol.io/) server, so an agent (Claude Desktop, Claude Code, Cursor, or any MCP client) can query your health data and add or remove charts on the dashboard. It runs over stdio and reads the same `DATA_DIR` as the web server, so views an agent adds appear in the **Views** section (it refreshes when the tab regains focus). It does not need `ANTHROPIC_API_KEY`.
+`mcp-server.js` is a [Model Context Protocol](https://modelcontextprotocol.io/) server, so an agent (Claude Desktop, Claude Code, Cursor, or any MCP client) can query and log your health data, manage your supplement and medication protocols, and add or remove charts on the dashboard. It runs over stdio and reads the same `DATA_DIR` as the web server, so views an agent adds appear in the **Views** section (it refreshes when the tab regains focus). It does not need `ANTHROPIC_API_KEY`.
 
 | Tool | What it does |
 | --- | --- |
@@ -154,8 +154,19 @@ Just drop the PDF/PNG/CSV into the 'import' page, AI will OCR then import values
 | `add_view` | Add a chart (`line`, `bar`, `area`, or `number`) over one or more metrics |
 | `update_view` | Rename, re-scope, reorder, or star/unstar (hide) a view |
 | `remove_view` | Delete a view (the metric data itself is untouched) |
+| `get_bloodwork` | Lab results by draw date, with each marker's unit, lab reference range and optimal zone |
+| `get_metric_rows` | Raw rows with ids, one per date, metric and source (use with `delete_metric`) |
+| `log_body` | Record weight and body composition for a date |
+| `log_bloodwork` | Record lab marker results for a draw date |
+| `log_metrics` | Record any numeric metrics for a date (sleep, resting HR, a new marker, ...) |
+| `delete_metric` | Delete one metric row by id |
+| `list_events` / `add_event` / `delete_event` | Life events annotated on the charts |
+| `list_protocols` | Supplement and medication protocols by month, with their items |
+| `create_protocol` / `update_protocol` / `delete_protocol` | Manage a month's protocol |
+| `add_protocol_item` / `update_protocol_item` / `delete_protocol_item` | Manage a protocol's items |
+| `copy_protocol_to_next_month` | Carry a protocol and its items into the next month |
 
-Every tool takes an optional `user_id`. Set `HEALTH_USER_ID` to pick a default profile; with a single profile it is picked automatically.
+Every tool takes an optional `user_id`. Set `HEALTH_USER_ID` to pick a default profile; with a single profile it is picked automatically. Writes use the source `manual` unless you pass `source`. Writing the same date, metric and source again overwrites the value. Delete tools are marked `destructiveHint`, so MCP clients ask before running them.
 
 Run it by hand:
 

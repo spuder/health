@@ -43,10 +43,20 @@ after(async () => {
 test('advertises the expected tools', async () => {
   const { tools } = await client.listTools()
   assert.deepEqual(tools.map(t => t.name).sort(), [
-    'add_view', 'get_view_data', 'list_metrics', 'list_users', 'list_views',
-    'query_metrics', 'remove_view', 'update_view',
+    'add_event', 'add_protocol_item', 'add_view', 'copy_protocol_to_next_month',
+    'create_protocol', 'delete_event', 'delete_metric', 'delete_protocol',
+    'delete_protocol_item', 'get_bloodwork', 'get_metric_rows', 'get_view_data',
+    'list_events', 'list_metrics', 'list_protocols', 'list_users', 'list_views',
+    'log_bloodwork', 'log_body', 'log_metrics', 'query_metrics', 'remove_view',
+    'update_protocol', 'update_protocol_item', 'update_view',
   ])
-  assert.equal(tools.find(t => t.name === 'remove_view').annotations.destructiveHint, true)
+  const annotations = name => tools.find(t => t.name === name).annotations ?? {}
+  for (const name of ['remove_view', 'delete_metric', 'delete_protocol', 'delete_protocol_item', 'delete_event']) {
+    assert.equal(annotations(name).destructiveHint, true, `${name} is destructive`)
+  }
+  for (const name of ['list_protocols', 'get_bloodwork', 'get_metric_rows']) {
+    assert.equal(annotations(name).readOnlyHint, true, `${name} is read-only`)
+  }
 })
 
 test('list_users and user resolution', async () => {

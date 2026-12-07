@@ -37,6 +37,9 @@ jobs:
         node --check db.js
         node --check views.js
         node --check metrics-query.js
+        node --check markers.js
+        node --check health-data.js
+        node --check protocols.js
         node --check mcp-server.js
 
     - name: Install dependencies

@@ -21,9 +21,17 @@ export const ACCESS_LEVELS = ['read', 'write']
 const TOKENS_FILE = () => path.join(DATA_DIR, 'mcp-tokens.json')
 const sha256 = s => crypto.createHash('sha256').update(s).digest('hex')
 
+const HASH_RE = /^[0-9a-f]{64}$/
+
+// Throws on an unreadable or malformed file. The management routes surface
+// that as a 500; verifyToken (the public path) fails closed instead.
 function readAll() {
-  try { return JSON.parse(fs.readFileSync(TOKENS_FILE(), 'utf8')) }
+  let raw
+  try { raw = fs.readFileSync(TOKENS_FILE(), 'utf8') }
   catch (err) { if (err.code === 'ENOENT') return []; throw err }
+  const parsed = JSON.parse(raw)
+  if (!Array.isArray(parsed)) throw new Error(`${TOKENS_FILE()} is not a JSON array`)
+  return parsed
 }
 
 // Write-then-rename so a crash mid-write can't leave a truncated file that
@@ -81,17 +89,25 @@ export function revokeAllTokensForUser(userId) {
 const LAST_USED_RESOLUTION_MS = 60_000
 
 // Returns { id, user_id, access, label } for a valid token, else null.
+// This runs on the public /mcp route before anything else, so it must never
+// throw: a corrupt token file means "nobody is authorized", not a crash.
 export function verifyToken(token) {
   if (typeof token !== 'string' || !token.startsWith(TOKEN_PREFIX)) return null
+  let all
+  try { all = readAll() } catch (err) {
+    console.error(`[mcp] token store unreadable, refusing all tokens: ${err.message}`)
+    return null
+  }
+  // The lookup key is a SHA-256 of a 256-bit secret, so a plain comparison
+  // leaks nothing useful through timing.
   const hash = sha256(token)
-  const all = readAll()
-  const t = all.find(x => crypto.timingSafeEqual(Buffer.from(x.hash, 'hex'), Buffer.from(hash, 'hex')))
-  if (!t) return null
+  const t = all.find(x => x && typeof x.hash === 'string' && HASH_RE.test(x.hash) && x.hash === hash)
+  if (!t || typeof t.user_id !== 'string') return null
   // Record usage, but at most once a minute so a chatty agent doesn't rewrite the file per call.
   const now = Date.now()
   if (!t.last_used_at || now - Date.parse(t.last_used_at) > LAST_USED_RESOLUTION_MS) {
     t.last_used_at = new Date(now).toISOString()
     try { writeAll(all) } catch (err) { console.error(`[mcp] could not record token use: ${err.message}`) }
   }
-  return { id: t.id, user_id: t.user_id, access: t.access, label: t.label }
+  return { id: t.id, user_id: t.user_id, access: t.access === 'write' ? 'write' : 'read', label: t.label }
 }

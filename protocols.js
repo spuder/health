@@ -37,6 +37,7 @@ export function listProtocols(db, { month } = {}) {
 export function createProtocol(db, { month, name, color = '#7c3aed', items = [] }) {
   if (!MONTH_RE.test(month ?? '')) throw new ViewError('month (YYYY-MM) is required')
   const cleanName = requireName(name)
+  if (!Array.isArray(items)) throw new ViewError('items must be an array of names')
   const cleanItems = items.map(i => requireName(i, 'sub-protocol name'))
   return db.transaction(() => {
     const { lastInsertRowid } = db.prepare('INSERT INTO protocols (month, name, color) VALUES (?, ?, ?)')

@@ -1,6 +1,5 @@
 import 'dotenv/config'
 import express from 'express'
-import cors from 'cors'
 import path from 'path'
 import fs from 'fs'
 import crypto from 'crypto'
@@ -29,8 +28,17 @@ const app = express()
 const upload = multer({ storage: multer.memoryStorage() })
 const PORT = process.env.PORT || 3001
 
-app.use(cors())
-app.use(express.json({ limit: '50mb' }))
+// No CORS: the dashboard is same-origin in production and goes through the Vite
+// proxy in dev, and Health Auto Export / scripts aren't browsers. The old
+// allow-every-origin cors() let any web page the user visited while on the
+// tailnet call /api from their browser and read the response, which (with
+// POST /mcp-tokens) would hand that page a write token usable from the
+// public /mcp. Only /mcp sends CORS headers (mcp-http.js), and it requires a token.
+//
+// /mcp is skipped here: it's public, so it parses its own (small) body only
+// after the token has been checked.
+const jsonBody = express.json({ limit: '50mb' })
+app.use((req, res, next) => (req.path === '/mcp' ? next() : jsonBody(req, res, next)))
 app.use(express.static(path.join(__dirname, 'client/dist')))
 
 // ── Helpers ───────────────────────────────────────────────────
@@ -1654,18 +1662,20 @@ const protocolRoute = fn => (req, res) => {
 app.get('/api/:userId/protocols', requireUser, protocolRoute(db => listProtocols(db)))
 app.post('/api/:userId/protocols', requireUser, protocolRoute((db, req) => createProtocol(db, req.body)))
 app.patch('/api/:userId/protocols/:id', requireUser, protocolRoute((db, req) => updateProtocol(db, req.params.id, req.body)))
-app.delete('/api/:userId/protocols/:id', requireUser, protocolRoute((db, req) => (deleteProtocol(db, req.params.id), { ok: true })))
+// Deletes stay idempotent like they were before protocols.js: deleting an id
+// that's already gone (double click, stale tab) is still { ok: true }.
+const idempotentDelete = fn => (db, req) => {
+  try { fn(db, req.params.id) } catch (err) { if (!(err instanceof ViewError && err.status === 404)) throw err }
+  return { ok: true }
+}
+app.delete('/api/:userId/protocols/:id', requireUser, protocolRoute(idempotentDelete(deleteProtocol)))
 app.post('/api/:userId/protocols/:id/sub', requireUser, protocolRoute((db, req) => addSubProtocol(db, req.params.id, req.body)))
 app.patch('/api/:userId/sub-protocols/:id', requireUser, protocolRoute((db, req) => updateSubProtocol(db, req.params.id, req.body)))
-app.delete('/api/:userId/sub-protocols/:id', requireUser, protocolRoute((db, req) => (deleteSubProtocol(db, req.params.id), { ok: true })))
+app.delete('/api/:userId/sub-protocols/:id', requireUser, protocolRoute(idempotentDelete(deleteSubProtocol)))
 app.post('/api/:userId/protocols/:id/copy-to-next', requireUser, protocolRoute((db, req) => {
   const { nextMonth, protocol } = copyProtocolToNextMonth(db, req.params.id)
   return { ok: true, nextMonth, protocol }
 }))
-
-// ─────────────────────────────────────────────────────────────
-// SPA fallback
-// ─────────────────────────────────────────────────────────────
 
 // ─────────────────────────────────────────────────────────────
 // Views & generic metric queries (#12). Thin wrappers over views.js and
@@ -1754,6 +1764,20 @@ app.delete('/api/:userId/views/:view', requireUser, (req, res) => {
 // /api they must only be reachable from the tailnet, never publicly.
 // ─────────────────────────────────────────────────────────────
 
+// Defense in depth on top of having no CORS: refuse token routes when the
+// browser says the request comes from another site. Requests with no Origin
+// (curl, server-side scripts) are allowed, like the rest of /api.
+function sameOriginOnly(req, res, next) {
+  const origin = req.get('origin')
+  if (origin) {
+    let host
+    try { host = new URL(origin).host } catch {}
+    if (host !== req.get('host')) return res.status(403).json({ error: 'cross-origin request refused' })
+  }
+  next()
+}
+app.use('/api/:userId/mcp-tokens', sameOriginOnly)
+
 app.get('/api/:userId/mcp-tokens', requireUser, (req, res) => {
   res.json(listTokens(req.params.userId))
 })
@@ -1770,6 +1794,10 @@ app.delete('/api/:userId/mcp-tokens/:id', requireUser, (req, res) => {
 })
 
 mountMcpHttp(app)
+
+// ─────────────────────────────────────────────────────────────
+// SPA fallback
+// ─────────────────────────────────────────────────────────────
 
 // Unmatched /api/* paths must 404 as JSON. Falling through to the catch-all
 // below answered them with index.html and a 200, so `res.json()` in

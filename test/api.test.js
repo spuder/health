@@ -86,6 +86,7 @@ test('protocol REST routes keep the shapes ProtocolsSection relies on', async ()
   assert.equal(p.status, 200)
   assert.deepEqual(p.body.sub_protocols, [])
   assert.equal((await req('POST', '/finn/protocols', { month: '2026-05' })).status, 400)
+  assert.equal((await req('POST', '/finn/protocols', { month: '2026-05', name: 'x', items: 'abc' })).status, 400)
 
   const sub = (await req('POST', `/finn/protocols/${p.body.id}/sub`, { name: 'Magnesium' })).body
   assert.equal(sub.protocol_id, p.body.id)
@@ -102,6 +103,8 @@ test('protocol REST routes keep the shapes ProtocolsSection relies on', async ()
 
   assert.deepEqual((await req('DELETE', `/finn/sub-protocols/${sub.id}`)).body, { ok: true })
   assert.deepEqual((await req('DELETE', `/finn/protocols/${p.body.id}`)).body, { ok: true })
-  assert.equal((await req('DELETE', `/finn/protocols/${p.body.id}`)).status, 404)
+  // Deletes stay idempotent, as they were before the refactor (double click / stale tab).
+  assert.deepEqual((await req('DELETE', `/finn/protocols/${p.body.id}`)).body, { ok: true })
+  assert.deepEqual((await req('DELETE', `/finn/sub-protocols/${sub.id}`)).body, { ok: true })
   assert.equal((await req('GET', '/finn/protocols')).body.length, 1)
 })

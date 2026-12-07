@@ -174,7 +174,14 @@ Then ask things like *"Look at my last two blood panels and my current protocol,
 Grok, ChatGPT and other hosted agents call MCP servers **from their own cloud**, so they can't reach an address that's only on your tailnet. You have to make `/mcp` reachable from the internet, and **only `/mcp`**:
 
 - `/mcp` requires a token. **The rest of the app (`/` and `/api/...`) has no authentication at all**, and that includes the endpoint that creates tokens. If the whole app is public, anyone can read your data and mint themselves a token.
-- With Tailscale Funnel, publish just that path, e.g. `tailscale funnel --bg --set-path /mcp http://127.0.0.1:3001/mcp`. With a reverse proxy, forward only `/mcp`. The docktail labels in `compose.yaml` keep the full app tailnet-only, and that should stay true.
+- **With Tailscale Funnel**, use a dedicated port that serves only `/mcp`. Funnel is switched on per host *and port*, not per path, so funneling `:443` on a node that also serves the dashboard on `:443` would make the whole app public. For example:
+  ```bash
+  tailscale funnel --bg --https=8443 --set-path /mcp http://127.0.0.1:3001/mcp
+  # agents then use https://<host>.ts.net:8443/mcp
+  ```
+  Then **check from a device that is off the tailnet** (phone on cellular): `https://<host>.ts.net:8443/mcp` should answer `401`, while `https://<host>.ts.net:8443/api/users` and `https://<host>.ts.net/` must not load. `tailscale funnel status` shows what is public. With a reverse proxy, forward only `/mcp`.
+- Keep the docktail service (`compose.yaml`) tailnet-only.
+- `/api` sends no CORS headers and the token routes refuse cross-origin requests, so a website you visit can't use your browser to mint a token. That doesn't make it safe to expose `/api` publicly.
 - Agents running on a machine inside your tailnet (Claude Code on your laptop, for example) can use the tailnet URL directly, with no funnel needed.
 
 ### Tools

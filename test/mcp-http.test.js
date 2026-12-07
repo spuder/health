@@ -117,11 +117,12 @@ test('a read-only token gets no write tools', async () => {
   const { token } = (await api('POST', '/alice/mcp-tokens', { label: 'Planner', access: 'read' })).body
   const { client, call } = await connect(token)
   try {
-    const names = (await client.listTools()).tools.map(t => t.name)
-    assert.ok(names.includes('list_protocols') && names.includes('get_bloodwork') && names.includes('query_metrics'))
-    for (const w of ['create_protocol', 'log_body', 'log_bloodwork', 'log_metrics', 'delete_metric', 'add_view', 'remove_view']) {
-      assert.ok(!names.includes(w), `${w} hidden from read-only token`)
-    }
+    // Exact set: a write tool wrongly annotated readOnlyHint would show up here.
+    const names = (await client.listTools()).tools.map(t => t.name).sort()
+    assert.deepEqual(names, [
+      'get_bloodwork', 'get_metric_rows', 'get_profile', 'get_view_data', 'list_events',
+      'list_metrics', 'list_protocols', 'list_views', 'query_metrics',
+    ])
     const r = await call('create_protocol', { month: '2026-12', name: 'Nope' })
     assert.equal(r.isError, true)
     assert.equal((await call('get_profile')).data.access, 'read')
@@ -147,4 +148,46 @@ test('revoking a token, or deleting its profile, cuts access immediately', async
 test('a bare token in the Authorization header also works', async () => {
   const { token } = (await api('POST', '/alice/mcp-tokens', { label: 'Bare', access: 'read' })).body
   assert.equal((await rawMcp({ Authorization: token })).status, 200)
+})
+
+test('a corrupt or malformed token file fails closed instead of crashing the server', async () => {
+  const file = path.join(dataDir, 'mcp-tokens.json')
+  const { token } = (await api('POST', '/alice/mcp-tokens', { label: 'Survivor', access: 'read' })).body
+  const backup = fs.readFileSync(file, 'utf8')
+  try {
+    for (const bad of ['{not json', '{"an":"object"}', JSON.stringify([{ id: 'x', user_id: 'alice', access: 'write', hash: 'abcd' }, null])]) {
+      fs.writeFileSync(file, bad)
+      assert.equal((await rawMcp({ Authorization: 'Bearer hmcp_anything' })).status, 401, `rejects with ${bad}`)
+      assert.equal((await rawMcp({ Authorization: `Bearer ${token}` })).status, 401)
+    }
+    assert.equal((await fetch(`${origin}/api/users`)).status, 200, 'server is still up')
+  } finally { fs.writeFileSync(file, backup) }
+  assert.equal((await rawMcp({ Authorization: `Bearer ${token}` })).status, 200)
+})
+
+test('other sites cannot mint tokens through the browser; /mcp itself allows CORS', async () => {
+  const evil = { Origin: 'https://evil.example', 'Content-Type': 'application/json' }
+  const pre = await fetch(`${origin}/api/alice/mcp-tokens`, { method: 'OPTIONS', headers: { ...evil, 'Access-Control-Request-Method': 'POST' } })
+  assert.equal(pre.headers.get('access-control-allow-origin'), null)
+  const users = await fetch(`${origin}/api/users`, { headers: evil })
+  assert.equal(users.headers.get('access-control-allow-origin'), null, '/api sends no CORS headers')
+  const post = await fetch(`${origin}/api/alice/mcp-tokens`, { method: 'POST', headers: evil, body: JSON.stringify({ label: 'x', access: 'write' }) })
+  assert.equal(post.status, 403)
+  const same = await fetch(`${origin}/api/alice/mcp-tokens`, { method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' }, body: JSON.stringify({ label: 'same-origin', access: 'read' }) })
+  assert.equal(same.status, 201)
+
+  const mcpPre = await fetch(`${origin}/mcp`, { method: 'OPTIONS', headers: { ...evil, 'Access-Control-Request-Method': 'POST', 'Access-Control-Request-Headers': 'authorization,content-type' } })
+  assert.equal(mcpPre.headers.get('access-control-allow-origin'), '*')
+})
+
+test('/mcp checks the token before reading the body, and caps the body size', async () => {
+  const big = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: { pad: 'x'.repeat(2 * 1024 * 1024) } })
+  const headers = { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' }
+  assert.equal((await fetch(`${origin}/mcp`, { method: 'POST', headers, body: big })).status, 401)
+  const { token } = (await api('POST', '/alice/mcp-tokens', { label: 'Big', access: 'read' })).body
+  const r = await fetch(`${origin}/mcp`, { method: 'POST', headers: { ...headers, Authorization: `Bearer ${token}` }, body: big })
+  assert.equal(r.status, 413)
+  assert.equal((await r.json()).jsonrpc, '2.0')
+  const bad = await fetch(`${origin}/mcp`, { method: 'POST', headers: { ...headers, Authorization: `Bearer ${token}` }, body: '{oops' })
+  assert.equal(bad.status, 400)
 })

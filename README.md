@@ -21,6 +21,7 @@
   <a href="#deploying-with-docker--tailscale">Self-hosting</a> ·
   <a href="#auto-health-export">Apple Health sync</a> ·
   <a href="#import">Import</a> ·
+  <a href="#mcp-server-agents">MCP</a> ·
   <a href="#development">Development</a> ·
   <a href="https://github.com/spuder/health/issues">Issues</a>
 </p>
@@ -42,6 +43,7 @@
 - **Track protocols:** supplements and medications over time.
 - **Optional OCR** scanning of bloodwork.
 - **REST API** to sync with external services.
+- **MCP server** so AI agents on your tailnet can read and update your data (weight, bloodwork, protocols, and more), using per-profile tokens.
 
 ## What it does
 
@@ -70,6 +72,8 @@ make dev
 ```
 
 Installs client dependencies, starts the API server on port 3001 and the Vite dev server on port 5173 (with hot reload). Open `http://localhost:5173` in your browser, or use the mobile preview vscode extension
+
+Run the tests with `npm test`.
 
 ## Deploying with Docker + Tailscale
 
@@ -135,6 +139,66 @@ You can import from CSV, PNG or PDF
 **InBody**
 
 Just drop the PDF/PNG/CSV into the 'import' page, AI will OCR then import values. 
+
+## MCP server (agents)
+
+The dashboard serves a [Model Context Protocol](https://modelcontextprotocol.io/) endpoint at **`/mcp`** (Streamable HTTP). Agents on your tailnet (Claude Code, Grok, scripts, ...) can use it to query and log your health data, manage your supplement and medication protocols, and add or remove charts on the dashboard. Changes show up in the dashboard right away.
+
+**Each connection is scoped to one profile.** You create access tokens per profile under **Settings → Agent access (MCP)**. A token can only read or write the profile it was created for: no tool takes a user id, so an agent can't reach another family member's data even by mistake. Tokens are either **read only** (write tools are hidden entirely) or **read & write**. You can revoke a token at any time, and deleting a profile revokes all of its tokens. The settings page shows when each token was last used, and the server logs one line per tool call.
+
+### Connecting an agent
+
+The endpoint lives on your tailnet at the docktail service address, **`https://health.<your-tailnet>.ts.net/mcp`**. Like the rest of the dashboard it is never exposed publicly. Send the token as `Authorization: Bearer <token>`.
+
+**Claude Code:**
+
+```bash
+claude mcp add --transport http health https://health.<your-tailnet>.ts.net/mcp \
+  --header "Authorization: Bearer hmcp_..."
+```
+
+**Any other MCP client** (a Grok CLI or bot, Cursor, your own scripts, ...): use that URL, the Streamable HTTP transport, and the same header.
+
+**The agent has to run on a device in your tailnet.** Agents that call MCP servers from their vendor's cloud can't reach a tailnet address. That includes xAI's API remote MCP tool (`server_url=...`), ChatGPT connectors and claude.ai connectors. To use Grok, run the agent (CLI, bot or script) on a machine in your tailnet so that it connects to `/mcp` itself.
+
+Then ask things like *"Look at my last two blood panels and my current protocol, and suggest changes for next month"*, *"Log 181.4 lb for today"*, or *"Copy my December protocol to January, and swap creatine 5g for 10g."*
+
+### Tools
+
+| Tool | What it does |
+| --- | --- |
+| `get_profile` | The profile this token is bound to, and its access level |
+| `list_metrics` | Every metric key with counts, date span, sources and latest value |
+| `query_metrics` | Daily series plus min/max/avg/first/last for one or more metrics, by date range or last N days |
+| `list_views` | The custom views on the dashboard |
+| `get_view_data` | The data a view charts |
+| `add_view` | Add a chart (`line`, `bar`, `area`, or `number`) over one or more metrics |
+| `update_view` | Rename, re-scope, reorder, or star/unstar (hide) a view |
+| `remove_view` | Delete a view (the metric data itself is untouched) |
+| `get_bloodwork` | Lab results by draw date, with each marker's unit, lab reference range and optimal zone |
+| `get_metric_rows` | Raw rows with ids, one per date, metric and source (use with `delete_metric`) |
+| `log_body` | Record weight and body composition for a date |
+| `log_bloodwork` | Record lab marker results for a draw date |
+| `log_metrics` | Record any numeric metrics for a date (sleep, resting HR, a new marker, ...) |
+| `delete_metric` | Delete one metric row by id |
+| `list_events` / `add_event` / `delete_event` | Life events annotated on the charts |
+| `list_protocols` | Supplement and medication protocols by month, with their items |
+| `create_protocol` / `update_protocol` / `delete_protocol` | Manage a month's protocol |
+| `add_protocol_item` / `update_protocol_item` / `delete_protocol_item` | Manage a protocol's items |
+| `copy_protocol_to_next_month` | Carry a protocol and its items into the next month |
+
+Writes use the source `manual` unless you pass `source`. Writing the same date, metric and source again overwrites the value. Delete tools are marked `destructiveHint`, so MCP clients ask before running them.
+
+### Local stdio (optional)
+
+To run on the same machine without a token, `mcp-server.js` also speaks stdio. It is bound to one profile through `HEALTH_USER_ID`; that's optional only when exactly one profile exists. Set `HEALTH_MCP_READ_ONLY=1` for read-only access.
+
+```bash
+claude mcp add health --env DATA_DIR=/path/to/health/data --env HEALTH_USER_ID=your-user-id -- node /path/to/health/mcp-server.js
+# or inside the container:  docker exec -i -e HEALTH_USER_ID=your-user-id health node mcp-server.js
+```
+
+The same views are available over REST: `GET/POST /api/{userId}/views`, `GET/PATCH/DELETE /api/{userId}/views/{id-or-slug}`, `GET /api/{userId}/views/{id-or-slug}/data`, plus `GET /api/{userId}/metrics` and `GET /api/{userId}/metrics/query?metric=weight&days=30`.
 
 ## Related
 

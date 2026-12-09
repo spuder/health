@@ -1,6 +1,5 @@
 import 'dotenv/config'
 import express from 'express'
-import cors from 'cors'
 import path from 'path'
 import fs from 'fs'
 import crypto from 'crypto'
@@ -9,6 +8,13 @@ import multer from 'multer'
 
 import Anthropic from '@anthropic-ai/sdk'
 import { getDb, readUsers, writeUsers, archiveUserDb, archiveUserPdfs, archiveUserDna, DATA_DIR } from './db.js'
+import { BODY_METRICS, SLEEP_METRICS, EXERCISE_METRICS, HEARTRATE_METRICS, SECTION_METRICS, markerRanges } from './markers.js'
+import { normalizeMetricKey, upsertMetrics, getMetricRows, deleteMetricRow } from './health-data.js'
+import { listProtocols, createProtocol, updateProtocol, deleteProtocol, addSubProtocol, updateSubProtocol, deleteSubProtocol, copyProtocolToNextMonth } from './protocols.js'
+import { listTokens, createToken, revokeToken, revokeAllTokensForUser } from './mcp-tokens.js'
+import { mountMcpHttp } from './mcp-http.js'
+import { listViews, getView, addView, updateView, removeView, ViewError } from './views.js'
+import { listMetrics, queryMetrics, getViewData } from './metrics-query.js'
 
 if (!process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_API_KEY === 'your_api_key_here') {
   console.error('FATAL: ANTHROPIC_API_KEY is not set. Add it to your .env file.')
@@ -22,8 +28,17 @@ const app = express()
 const upload = multer({ storage: multer.memoryStorage() })
 const PORT = process.env.PORT || 3001
 
-app.use(cors())
-app.use(express.json({ limit: '50mb' }))
+// No CORS: the dashboard is same-origin in production and goes through the Vite
+// proxy in dev, and Health Auto Export / scripts aren't browsers. The old
+// allow-every-origin cors() let any web page the user visited while on the
+// tailnet call /api from their browser and read the response, which (with
+// POST /mcp-tokens) would hand that page a write token. Only /mcp sends CORS
+// headers (mcp-http.js), and it requires a token.
+//
+// /mcp is skipped here: it parses its own (small) body only after the token
+// has been checked.
+const jsonBody = express.json({ limit: '50mb' })
+app.use((req, res, next) => (req.path === '/mcp' ? next() : jsonBody(req, res, next)))
 app.use(express.static(path.join(__dirname, 'client/dist')))
 
 // ── Helpers ───────────────────────────────────────────────────
@@ -59,14 +74,6 @@ function pivotMetrics(rows) {
     if (entry.notes == null && row.notes != null) entry.notes = row.notes
   }
   return Object.values(byDate).sort((a, b) => a.date.localeCompare(b.date))
-}
-
-// Normalize free-typed marker names into the snake_case keys used as `metrics.metric`
-// (e.g. "Total Testosterone" -> "total_testosterone").
-function normalizeMetricKey(raw) {
-  if (typeof raw !== 'string') return null
-  const key = raw.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '')
-  return key || null
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -173,6 +180,11 @@ app.delete('/api/users/:userId', requireUser, (req, res) => {
   // gone from the UI, rather than listed but holding a closed connection.
   writeUsers(readUsers().filter(u => u.id !== userId))
 
+  // MCP tokens are bound to the profile id, and ids are slugs of the display
+  // name: a re-created profile with the same name must not inherit them.
+  const tokensRevoked = revokeAllTokensForUser(userId)
+  if (tokensRevoked) console.log(`[users] ${userId}: revoked ${tokensRevoked} MCP token(s)`)
+
   const archived = { db: [], pdfs: null, dna: null }
   try {
     const db = archiveUserDb(userId)
@@ -197,21 +209,6 @@ app.delete('/api/users/:userId', requireUser, (req, res) => {
 // Body  (metrics: weight, bmi, skeletal_muscle_mass, visceral_fat)
 // ─────────────────────────────────────────────────────────────
 
-const BODY_METRICS = [
-  'weight', 'bmi', 'skeletal_muscle_mass', 'body_fat_mass', 'body_fat',
-  'lean_mass', 'visceral_fat', 'bmr', 'total_body_water',
-]
-
-// Include list for GET /exercise. `GET /blood` is the complement of the four section
-// lists, so anything a client reads but that is missing here silently shows up in Labs —
-// which is exactly what happened to hr_hard_minutes (written by POST /exercise, read by
-// ExerciseSection) until it was added below.
-const EXERCISE_METRICS = [
-  'exercise_minutes', 'workout_minutes', 'workout_count', 'hr_hard_minutes',
-  'hr_z1_min', 'hr_z2_min', 'hr_z3_min', 'hr_z4_min', 'hr_z5_min',
-]
-
-const HEARTRATE_METRICS = ['resting_heart_rate', 'hrv', 'heart_rate']
 
 app.get('/api/:userId/body', requireUser, (req, res) => {
   const db = getDb(req.params.userId)
@@ -272,7 +269,6 @@ app.delete('/api/:userId/body/:id', requireUser, (req, res) => {
 // Blood  (metrics: testosterone, triglycerides, + any future markers)
 // ─────────────────────────────────────────────────────────────
 
-const SLEEP_METRICS = ['sleep_hours', 'sleep_quality', 'deep_sleep_hours', 'rem_sleep_hours', 'core_sleep_hours', 'awake_hours', 'bedtime', 'wake_time']
 
 // Parse "2026-07-08 23:10:31 -0600" → decimal hours (23.175)
 function parseTimeToHours(str) {
@@ -282,97 +278,10 @@ function parseTimeToHours(str) {
   return parseInt(m[1]) + parseInt(m[2]) / 60 + parseInt(m[3]) / 3600
 }
 
-// Ranges calibrated against Rythm Health's Optimal/Average/Out-of-Range classifications.
-// range_low/high = outer boundary (Average zone). optimal_low/high = inner target (Optimal zone).
-const BLOOD_MARKERS = {
-  // Hormones — Rythm Health uses optimization targets, not standard lab population ranges
-  testosterone: { unit: 'ng/dL', range_low: 300, range_high: 1000, optimal_low: 500, optimal_high: 900 },
-  total_testosterone: { unit: 'ng/dL', range_low: 300, range_high: 1000, optimal_low: 500, optimal_high: 900 },
-  free_testosterone: { unit: 'pg/mL', range_low: 46, range_high: 224, optimal_low: 120, optimal_high: 180 },
-  estrogen: { unit: 'pg/mL', range_low: 10, range_high: 50, optimal_low: 20, optimal_high: 40 },
-  estradiol: { unit: 'pg/mL', range_low: 10, range_high: 50, optimal_low: 20, optimal_high: 40 },
-  shbg: { unit: 'nmol/L', range_low: 10, range_high: 57, optimal_low: 20, optimal_high: 40 },
-  dhea_s: { unit: 'µg/dL', range_low: 80, range_high: 560, optimal_low: 200, optimal_high: 450 },
-  cortisol: { unit: 'µg/dL', range_low: 6, range_high: 23, optimal_low: 10, optimal_high: 18 },
-  igf1: { unit: 'ng/mL', range_low: 100, range_high: 303, optimal_low: 150, optimal_high: 250 },
-  psa: { unit: 'ng/mL', range_low: 0, range_high: 4, optimal_low: 0, optimal_high: 2.5 },
-  // Thyroid
-  tsh: { unit: 'uIU/mL', range_low: 0.4, range_high: 4.0, optimal_low: 1.0, optimal_high: 2.5 },
-  free_t3: { unit: 'pg/mL', range_low: 2.0, range_high: 4.4, optimal_low: 3.0, optimal_high: 4.0 },
-  free_t4: { unit: 'ng/dL', range_low: 0.8, range_high: 1.8, optimal_low: 1.1, optimal_high: 1.5 },
-  // Lipids — Rythm Health uses stricter optimal targets than standard labs
-  total_cholesterol: { unit: 'mg/dL', range_low: 0, range_high: 200, optimal_low: 0, optimal_high: 150 },
-  ldl: { unit: 'mg/dL', range_low: 0, range_high: 120, optimal_low: 0, optimal_high: 80 },
-  hdl: { unit: 'mg/dL', range_low: 40, range_high: 100, optimal_low: 60, optimal_high: 100 },
-  triglycerides: { unit: 'mg/dL', range_low: 0, range_high: 150, optimal_low: 0, optimal_high: 100 },
-  apob: { unit: 'mg/dL', range_low: 0, range_high: 90, optimal_low: 0, optimal_high: 70 },
-  remnant_cholesterol: { unit: 'mg/dL', range_low: 0, range_high: 30, optimal_low: 0, optimal_high: 18 },
-  triglycerides_hdl_ratio: { unit: '', range_low: 0, range_high: 2.0, optimal_low: 0, optimal_high: 1.5 },
-  total_cholesterol_hdl_ratio: { unit: '', range_low: 0, range_high: 3.5, optimal_low: 0, optimal_high: 3.0 },
-  ldl_apob_ratio: { unit: '', range_low: 1.0, range_high: null, optimal_low: 1.2, optimal_high: null },
-  // Blood sugar
-  glucose: { unit: 'mg/dL', range_low: 70, range_high: 99, optimal_low: 75, optimal_high: 90 },
-  hba1c: { unit: '%', range_low: 0, range_high: 5.7, optimal_low: 0, optimal_high: 5.2 },
-  fructosamine: { unit: 'umol/L', range_low: 200, range_high: 285, optimal_low: 200, optimal_high: 270 },
-  // Vitamins & minerals
-  vitamin_d: { unit: 'ng/mL', range_low: 30, range_high: 100, optimal_low: 50, optimal_high: 80 },
-  vitamin_b12: { unit: 'pg/mL', range_low: 200, range_high: 900, optimal_low: 400, optimal_high: 900 },
-  ferritin: { unit: 'ng/mL', range_low: 30, range_high: 300, optimal_low: 100, optimal_high: 200 },
-  iron: { unit: 'µg/dL', range_low: 60, range_high: 170, optimal_low: 80, optimal_high: 130 },
-  magnesium: { unit: 'mg/dL', range_low: 1.7, range_high: 2.2, optimal_low: 1.9, optimal_high: 2.1 },
-  calcium: { unit: 'mg/dL', range_low: 8.5, range_high: 10.5, optimal_low: 9.0, optimal_high: 10.0 },
-  // Inflammation
-  crp: { unit: 'mg/L', range_low: 0, range_high: 3.0, optimal_low: 0, optimal_high: 1.0 },
-  hscrp: { unit: 'mg/L', range_low: 0, range_high: 1.0, optimal_low: 0, optimal_high: 0.5 },
-  homocysteine: { unit: 'µmol/L', range_low: 0, range_high: 15, optimal_low: 0, optimal_high: 9 },
-  // CBC
-  white_blood_cells: { unit: '×10³/µL', range_low: 4.5, range_high: 11.0, optimal_low: 5.0, optimal_high: 7.0 },
-  red_blood_cells: { unit: '×10⁶/µL', range_low: 4.5, range_high: 5.9, optimal_low: 4.7, optimal_high: 5.5 },
-  hemoglobin: { unit: 'g/dL', range_low: 13.5, range_high: 17.5, optimal_low: 14.5, optimal_high: 17.0 },
-  hematocrit: { unit: '%', range_low: 41, range_high: 53, optimal_low: 43, optimal_high: 50 },
-  platelets: { unit: '×10³/µL', range_low: 150, range_high: 400, optimal_low: 150, optimal_high: 350 },
-  neutrophils: { unit: '%', range_low: 40, range_high: 70, optimal_low: 50, optimal_high: 65 },
-  lymphocytes: { unit: '%', range_low: 20, range_high: 40, optimal_low: 25, optimal_high: 38 },
-  monocytes: { unit: '%', range_low: 2, range_high: 10, optimal_low: 3, optimal_high: 8 },
-  eosinophils: { unit: '%', range_low: 0, range_high: 6, optimal_low: 0, optimal_high: 4 },
-  basophils: { unit: '%', range_low: 0, range_high: 2, optimal_low: 0, optimal_high: 1 },
-  // Metabolic panel
-  sodium: { unit: 'mEq/L', range_low: 136, range_high: 145, optimal_low: 138, optimal_high: 142 },
-  potassium: { unit: 'mEq/L', range_low: 3.5, range_high: 5.1, optimal_low: 4.0, optimal_high: 4.5 },
-  creatinine: { unit: 'mg/dL', range_low: 0.6, range_high: 1.1, optimal_low: 0.7, optimal_high: 1.0 },
-  egfr: { unit: 'mL/min', range_low: 60, range_high: 120, optimal_low: 90, optimal_high: 120 },
-  bun: { unit: 'mg/dL', range_low: 7, range_high: 20, optimal_low: 10, optimal_high: 18 },
-  uric_acid: { unit: 'mg/dL', range_low: 3.5, range_high: 7.0, optimal_low: 3.5, optimal_high: 6.0 },
-  albumin: { unit: 'g/dL', range_low: 3.5, range_high: 5.0, optimal_low: 4.0, optimal_high: 5.0 },
-  total_protein: { unit: 'g/dL', range_low: 6.0, range_high: 8.3, optimal_low: 6.5, optimal_high: 8.0 },
-  globulin: { unit: 'g/dL', range_low: 1.5, range_high: 3.5, optimal_low: 2.0, optimal_high: 3.0 },
-  // Liver
-  alt: { unit: 'U/L', range_low: 7, range_high: 56, optimal_low: 7, optimal_high: 30 },
-  ast: { unit: 'U/L', range_low: 10, range_high: 40, optimal_low: 10, optimal_high: 25 },
-  ggt: { unit: 'U/L', range_low: 8, range_high: 40, optimal_low: 8, optimal_high: 25 },
-  alkaline_phosphatase: { unit: 'U/L', range_low: 30, range_high: 120, optimal_low: 40, optimal_high: 80 },
-  total_bilirubin: { unit: 'mg/dL', range_low: 0.2, range_high: 1.2, optimal_low: 0.2, optimal_high: 0.8 },
-  // Semen analysis
-  semen_volume: { unit: 'mL', range_low: 1.4, range_high: null },
-  semen_ph: { unit: '', range_low: 7.2, range_high: null },
-  sperm_progressive_motility: { unit: '%', range_low: 32, range_high: null, optimal_low: 50, optimal_high: null },
-  sperm_non_progressive_motility: { unit: '%', range_low: null, range_high: null },
-  sperm_non_motile: { unit: '%', range_low: null, range_high: 58 },
-  total_sperm_motility: { unit: '%', range_low: 40, range_high: null, optimal_low: 65, optimal_high: null },
-  sperm_morphology: { unit: '%', range_low: 4, range_high: null, optimal_low: 14, optimal_high: null },
-  sperm_count_per_ml: { unit: 'M/mL', range_low: 15, range_high: null, optimal_low: 100, optimal_high: null },
-  total_sperm_count: { unit: 'M', range_low: 39, range_high: null, optimal_low: 200, optimal_high: null },
-  total_progressive_sperm_count: { unit: 'M', range_low: 12.5, range_high: null, optimal_low: 40, optimal_high: null },
-  // Microplastics
-  microplastics_total: { unit: '', range_low: 6, range_high: 21, optimal_low: 0, optimal_high: 6 },
-  microplastics_30_70_um: { unit: '', range_low: 1, range_high: 4, optimal_low: 0, optimal_high: 1 },
-  microplastics_10_30_um: { unit: '', range_low: 4, range_high: 10, optimal_low: 0, optimal_high: 3 },
-  microplastics_under_10_um: { unit: '', range_low: 4, range_high: 12, optimal_low: 0, optimal_high: 3 },
-}
 
 app.get('/api/:userId/blood', requireUser, (req, res) => {
   const db = getDb(req.params.userId)
-  const exclude = [...BODY_METRICS, ...SLEEP_METRICS, ...EXERCISE_METRICS, ...HEARTRATE_METRICS]
+  const exclude = SECTION_METRICS
   const placeholders = exclude.map(() => '?').join(',')
   const rows = db.prepare(`
     SELECT id, date, metric, value, source, notes, created_at
@@ -381,18 +290,7 @@ app.get('/api/:userId/blood', requireUser, (req, res) => {
     ORDER BY date ASC, id ASC
   `).all(...exclude)
 
-  // Start with hardcoded fallbacks, then overlay lab-sourced range_low/high from DB.
-  // optimal_low/high always come from hardcoded values (tighter than lab normal range).
-  const markers = structuredClone(BLOOD_MARKERS)
-  const storedConfigs = db.prepare('SELECT * FROM marker_configs').all()
-  for (const cfg of storedConfigs) {
-    if (!markers[cfg.metric]) markers[cfg.metric] = {}
-    if (cfg.range_low != null) markers[cfg.metric].range_low = cfg.range_low
-    if (cfg.range_high != null) markers[cfg.metric].range_high = cfg.range_high
-    if (cfg.unit) markers[cfg.metric].unit = cfg.unit
-  }
-
-  res.json({ markers, entries: pivotMetrics(rows) })
+  res.json({ markers: markerRanges(db), entries: pivotMetrics(rows) })
 })
 
 app.post('/api/:userId/blood', requireUser, (req, res) => {
@@ -421,7 +319,7 @@ app.post('/api/:userId/blood', requireUser, (req, res) => {
 
 app.delete('/api/:userId/blood/:id', requireUser, (req, res) => {
   const db = getDb(req.params.userId)
-  const exclude = [...BODY_METRICS, ...SLEEP_METRICS, ...EXERCISE_METRICS, ...HEARTRATE_METRICS]
+  const exclude = SECTION_METRICS
   const placeholders = exclude.map(() => '?').join(',')
   db.prepare(`DELETE FROM metrics WHERE id = ? AND metric NOT IN (${placeholders})`).run(req.params.id, ...exclude)
   res.json({ ok: true })
@@ -1754,100 +1652,148 @@ app.delete('/api/:userId/dna/files/:id', requireUser, (req, res) => {
 // Protocols
 // ─────────────────────────────────────────────────────────────
 
-app.get('/api/:userId/protocols', requireUser, (req, res) => {
-  const db = getDb(req.params.userId)
-  db.pragma('foreign_keys = ON')
-  const protocols = db.prepare('SELECT * FROM protocols ORDER BY month ASC, sort_order ASC, id ASC').all()
-  const subs = db.prepare('SELECT * FROM sub_protocols ORDER BY sort_order ASC, id ASC').all()
-  const subsByProtocol = {}
-  for (const s of subs) {
-    if (!subsByProtocol[s.protocol_id]) subsByProtocol[s.protocol_id] = []
-    subsByProtocol[s.protocol_id].push(s)
+// Logic lives in protocols.js (shared with mcp-server.js); these only map
+// ViewError → HTTP status. Response shapes are what ProtocolsSection expects.
+const protocolRoute = fn => (req, res) => {
+  try { res.json(fn(getDb(req.params.userId), req)) }
+  catch (err) { sendViewError(res, err) }
+}
+
+app.get('/api/:userId/protocols', requireUser, protocolRoute(db => listProtocols(db)))
+app.post('/api/:userId/protocols', requireUser, protocolRoute((db, req) => createProtocol(db, req.body)))
+app.patch('/api/:userId/protocols/:id', requireUser, protocolRoute((db, req) => updateProtocol(db, req.params.id, req.body)))
+// Deletes stay idempotent like they were before protocols.js: deleting an id
+// that's already gone (double click, stale tab) is still { ok: true }.
+const idempotentDelete = fn => (db, req) => {
+  try { fn(db, req.params.id) } catch (err) { if (!(err instanceof ViewError && err.status === 404)) throw err }
+  return { ok: true }
+}
+app.delete('/api/:userId/protocols/:id', requireUser, protocolRoute(idempotentDelete(deleteProtocol)))
+app.post('/api/:userId/protocols/:id/sub', requireUser, protocolRoute((db, req) => addSubProtocol(db, req.params.id, req.body)))
+app.patch('/api/:userId/sub-protocols/:id', requireUser, protocolRoute((db, req) => updateSubProtocol(db, req.params.id, req.body)))
+app.delete('/api/:userId/sub-protocols/:id', requireUser, protocolRoute(idempotentDelete(deleteSubProtocol)))
+app.post('/api/:userId/protocols/:id/copy-to-next', requireUser, protocolRoute((db, req) => {
+  const { nextMonth, protocol } = copyProtocolToNextMonth(db, req.params.id)
+  return { ok: true, nextMonth, protocol }
+}))
+
+// ─────────────────────────────────────────────────────────────
+// Views & generic metric queries (#12). Thin wrappers over views.js and
+// metrics-query.js, which the MCP server (mcp-server.js) also calls.
+// ─────────────────────────────────────────────────────────────
+
+function sendViewError(res, err) {
+  if (err instanceof ViewError) return res.status(err.status).json({ error: err.message })
+  console.error('[views]', err)
+  res.status(500).json({ error: err.message })
+}
+
+app.get('/api/:userId/metrics', requireUser, (req, res) => {
+  res.json(listMetrics(getDb(req.params.userId), { search: req.query.search }))
+})
+
+// GET /api/:userId/metrics/query?metric=a&metric=b&from=&to=&days=&source=&aggregate=&limit=
+app.get('/api/:userId/metrics/query', requireUser, (req, res) => {
+  try {
+    const q = req.query
+    const metrics = [].concat(q.metric ?? []).flatMap(m => String(m).split(','))
+    const num = v => (v == null || v === '' ? undefined : Number(v))
+    res.json(queryMetrics(getDb(req.params.userId), metrics, {
+      from: q.from, to: q.to, days: num(q.days), source: q.source,
+      aggregate: q.aggregate, limit: num(q.limit),
+    }))
+  } catch (err) { sendViewError(res, err) }
+})
+
+// Generic write: { date, values: { metric: number }, source?, notes? }. POST /body,
+// /blood etc. only accept a fixed handful of fields; this logs any metric.
+app.post('/api/:userId/metrics', requireUser, (req, res) => {
+  try { res.json(upsertMetrics(getDb(req.params.userId), req.body ?? {})) }
+  catch (err) { sendViewError(res, err) }
+})
+
+// Raw rows with ids (for DELETE /metrics/:id). ?metric=a,b&from=&to=&source=&limit=
+app.get('/api/:userId/metrics/rows', requireUser, (req, res) => {
+  try {
+    const q = req.query
+    const metrics = [].concat(q.metric ?? []).flatMap(m => String(m).split(','))
+    res.json(getMetricRows(getDb(req.params.userId), { metrics, from: q.from, to: q.to, source: q.source, limit: q.limit }))
+  } catch (err) { sendViewError(res, err) }
+})
+
+app.delete('/api/:userId/metrics/:id', requireUser, (req, res) => {
+  try { res.json({ ok: true, deleted: deleteMetricRow(getDb(req.params.userId), req.params.id) }) }
+  catch (err) { sendViewError(res, err) }
+})
+
+app.get('/api/:userId/views', requireUser, (req, res) => {
+  res.json(listViews(getDb(req.params.userId), { starredOnly: req.query.starred === '1' }))
+})
+
+app.post('/api/:userId/views', requireUser, (req, res) => {
+  try { res.status(201).json(addView(getDb(req.params.userId), req.body)) }
+  catch (err) { sendViewError(res, err) }
+})
+
+app.get('/api/:userId/views/:view', requireUser, (req, res) => {
+  const view = getView(getDb(req.params.userId), req.params.view)
+  if (!view) return res.status(404).json({ error: `view '${req.params.view}' not found` })
+  res.json(view)
+})
+
+app.get('/api/:userId/views/:view/data', requireUser, (req, res) => {
+  try {
+    const days = req.query.days ? Number(req.query.days) : undefined
+    res.json(getViewData(getDb(req.params.userId), req.params.view, { days, from: req.query.from, to: req.query.to }))
+  } catch (err) { sendViewError(res, err) }
+})
+
+app.patch('/api/:userId/views/:view', requireUser, (req, res) => {
+  try { res.json(updateView(getDb(req.params.userId), req.params.view, req.body)) }
+  catch (err) { sendViewError(res, err) }
+})
+
+app.delete('/api/:userId/views/:view', requireUser, (req, res) => {
+  try { res.json({ ok: true, removed: removeView(getDb(req.params.userId), req.params.view) }) }
+  catch (err) { sendViewError(res, err) }
+})
+
+// ─────────────────────────────────────────────────────────────
+// MCP (agent access). Tokens are per profile; POST /mcp itself is mcp-http.js.
+// These management routes are under /api, which has no auth: like the rest of
+// /api they rely on the app being tailnet-only.
+// ─────────────────────────────────────────────────────────────
+
+// Defense in depth on top of having no CORS: refuse token routes when the
+// browser says the request comes from another site. Requests with no Origin
+// (curl, server-side scripts) are allowed, like the rest of /api.
+function sameOriginOnly(req, res, next) {
+  const origin = req.get('origin')
+  if (origin) {
+    let host
+    try { host = new URL(origin).host } catch {}
+    if (host !== req.get('host')) return res.status(403).json({ error: 'cross-origin request refused' })
   }
-  res.json(protocols.map(p => ({ ...p, sub_protocols: subsByProtocol[p.id] ?? [] })))
+  next()
+}
+app.use('/api/:userId/mcp-tokens', sameOriginOnly)
+
+app.get('/api/:userId/mcp-tokens', requireUser, (req, res) => {
+  res.json(listTokens(req.params.userId))
 })
 
-app.post('/api/:userId/protocols', requireUser, (req, res) => {
-  const db = getDb(req.params.userId)
-  const { month, name, color = '#7c3aed' } = req.body
-  if (!month || !name) return res.status(400).json({ error: 'month and name required' })
-  const { lastInsertRowid } = db.prepare('INSERT INTO protocols (month, name, color) VALUES (?, ?, ?)').run(month, name, color)
-  res.json({ ...db.prepare('SELECT * FROM protocols WHERE id = ?').get(lastInsertRowid), sub_protocols: [] })
+// Returns the plaintext token exactly once.
+app.post('/api/:userId/mcp-tokens', requireUser, (req, res) => {
+  try { res.status(201).json(createToken(req.params.userId, req.body ?? {})) }
+  catch (err) { sendViewError(res, err) }
 })
 
-app.patch('/api/:userId/protocols/:id', requireUser, (req, res) => {
-  const db = getDb(req.params.userId)
-  const p = db.prepare('SELECT * FROM protocols WHERE id = ?').get(req.params.id)
-  if (!p) return res.status(404).json({ error: 'not found' })
-  const { name = p.name, color = p.color } = req.body
-  db.prepare('UPDATE protocols SET name = ?, color = ? WHERE id = ?').run(name, color, req.params.id)
-  res.json(db.prepare('SELECT * FROM protocols WHERE id = ?').get(req.params.id))
+app.delete('/api/:userId/mcp-tokens/:id', requireUser, (req, res) => {
+  try { res.json({ ok: true, revoked: revokeToken(req.params.userId, req.params.id) }) }
+  catch (err) { sendViewError(res, err) }
 })
 
-app.delete('/api/:userId/protocols/:id', requireUser, (req, res) => {
-  const db = getDb(req.params.userId)
-  db.pragma('foreign_keys = ON')
-  db.prepare('DELETE FROM protocols WHERE id = ?').run(req.params.id)
-  res.json({ ok: true })
-})
-
-app.post('/api/:userId/protocols/:id/sub', requireUser, (req, res) => {
-  const db = getDb(req.params.userId)
-  const { name } = req.body
-  if (!name) return res.status(400).json({ error: 'name required' })
-  const { lastInsertRowid } = db.prepare('INSERT INTO sub_protocols (protocol_id, name) VALUES (?, ?)').run(req.params.id, name)
-  res.json(db.prepare('SELECT * FROM sub_protocols WHERE id = ?').get(lastInsertRowid))
-})
-
-app.patch('/api/:userId/sub-protocols/:id', requireUser, (req, res) => {
-  const db = getDb(req.params.userId)
-  const s = db.prepare('SELECT * FROM sub_protocols WHERE id = ?').get(req.params.id)
-  if (!s) return res.status(404).json({ error: 'not found' })
-  const { name = s.name } = req.body
-  db.prepare('UPDATE sub_protocols SET name = ? WHERE id = ?').run(name, req.params.id)
-  res.json(db.prepare('SELECT * FROM sub_protocols WHERE id = ?').get(req.params.id))
-})
-
-app.delete('/api/:userId/sub-protocols/:id', requireUser, (req, res) => {
-  const db = getDb(req.params.userId)
-  db.prepare('DELETE FROM sub_protocols WHERE id = ?').run(req.params.id)
-  res.json({ ok: true })
-})
-
-app.post('/api/:userId/protocols/:id/copy-to-next', requireUser, (req, res) => {
-  const db = getDb(req.params.userId)
-  const src = db.prepare('SELECT * FROM protocols WHERE id = ?').get(req.params.id)
-  if (!src) return res.status(404).json({ error: 'not found' })
-
-  const [y, m] = src.month.split('-').map(Number)
-  const d = new Date(y, m)
-  const nextMonth = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
-
-  const subs = db.prepare('SELECT * FROM sub_protocols WHERE protocol_id = ?').all(src.id)
-
-  const existing = db.prepare(
-    "SELECT * FROM protocols WHERE month = ? AND LOWER(name) = LOWER(?)"
-  ).get(nextMonth, src.name)
-
-  if (existing) {
-    const existingSubs = db.prepare('SELECT * FROM sub_protocols WHERE protocol_id = ?').all(existing.id)
-    const existingNames = new Set(existingSubs.map(s => s.name.toLowerCase()))
-    for (const sub of subs) {
-      if (!existingNames.has(sub.name.toLowerCase())) {
-        db.prepare('INSERT INTO sub_protocols (protocol_id, name) VALUES (?, ?)').run(existing.id, sub.name)
-      }
-    }
-  } else {
-    const { lastInsertRowid } = db.prepare(
-      'INSERT INTO protocols (month, name, color) VALUES (?, ?, ?)'
-    ).run(nextMonth, src.name, src.color)
-    for (const sub of subs) {
-      db.prepare('INSERT INTO sub_protocols (protocol_id, name) VALUES (?, ?)').run(lastInsertRowid, sub.name)
-    }
-  }
-
-  res.json({ ok: true, nextMonth })
-})
+mountMcpHttp(app)
 
 // ─────────────────────────────────────────────────────────────
 // SPA fallback
